@@ -44,9 +44,16 @@ if not SHARED_SECRET:
 KOKORO_MODEL_PATH = os.environ.get("KOKORO_MODEL_PATH", os.path.expanduser("~/.cache/mondello-local-inference/kokoro-v1.0.onnx"))
 KOKORO_VOICES_PATH = os.environ.get("KOKORO_VOICES_PATH", os.path.expanduser("~/.cache/mondello-local-inference/voices-v1.0.bin"))
 
+# FLUX path — point at a local mflux-format mirror to avoid the gated HF
+# repo. `madroid/flux.1-schnell-mflux-4bit` is the community 4-bit quantized
+# version that mflux loads directly via model_path.
+FLUX_MODEL_PATH = os.environ.get("FLUX_MODEL_PATH", os.path.expanduser("~/.cache/mondello-local-inference/flux-schnell-4bit"))
+
 # Lazy globals — populated on first request so the daemon starts fast.
 _kokoro = None
 _kokoro_load_error: Optional[str] = None
+_flux = None
+_flux_load_error: Optional[str] = None
 
 
 def _load_kokoro():
@@ -62,6 +69,27 @@ def _load_kokoro():
     except Exception as e:
         _kokoro_load_error = f"{type(e).__name__}: {e}"
         log.error("Kokoro load failed: %s", _kokoro_load_error)
+
+
+def _load_flux():
+    global _flux, _flux_load_error
+    if _flux is not None or _flux_load_error is not None:
+        return
+    try:
+        from mflux.models.flux.variants.txt2img.flux import Flux1
+        from mflux.models.common.config.model_config import ModelConfig
+
+        if not os.path.isdir(FLUX_MODEL_PATH):
+            raise FileNotFoundError(
+                f"FLUX weights not found at {FLUX_MODEL_PATH}. Run: "
+                f"hf download madroid/flux.1-schnell-mflux-4bit --local-dir {FLUX_MODEL_PATH}"
+            )
+        log.info("loading FLUX.1-schnell from %s", FLUX_MODEL_PATH)
+        _flux = Flux1(model_path=FLUX_MODEL_PATH, model_config=ModelConfig.schnell())
+        log.info("FLUX loaded")
+    except Exception as e:
+        _flux_load_error = f"{type(e).__name__}: {e}"
+        log.error("FLUX load failed: %s", _flux_load_error)
 
 
 app = FastAPI(title="mondello-local-inference", version="0.1.0")
@@ -94,8 +122,10 @@ def health() -> dict:
                 "load_error": _kokoro_load_error,
             },
             "flux": {
-                "status": "not_implemented",
-                "note": "ship after Kokoro is verified end-to-end",
+                "status": "loaded" if _flux else ("error" if _flux_load_error else "not_loaded"),
+                "model_path": FLUX_MODEL_PATH,
+                "model_present": os.path.isdir(FLUX_MODEL_PATH),
+                "load_error": _flux_load_error,
             },
         },
         "auth_configured": bool(SHARED_SECRET),
@@ -158,15 +188,78 @@ class ImageRequest(BaseModel):
     style: str = Field(default="editorial-minimal")
 
 
+_ASPECT_DIMS = {
+    "16:9": (1280, 720),
+    "1:1": (1024, 1024),
+    "4:3": (1024, 768),
+}
+_STYLE_SUFFIX = {
+    "editorial-minimal": ", clean editorial illustration, minimalist composition, soft natural lighting, generous negative space",
+    "photographic": ", professional photography, sharp focus, natural lighting, high detail",
+    "illustration": ", digital illustration, stylized, vibrant colors, distinctive character",
+}
+
+
 @app.post("/image", dependencies=[Depends(_require_auth)])
 def image(req: ImageRequest) -> Response:
-    # Stub for now. Returning 501 lets the Worker fall through to its
-    # own 402 with `retry: true` — caller is not charged.
-    raise HTTPException(
-        status_code=501,
-        detail={
-            "error": "flux_not_yet_wired",
-            "hint": "FLUX.1-schnell ships in the next iteration; for now, /image is intentionally unavailable",
+    _load_flux()
+    if _flux is None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "flux_unavailable",
+                "load_error": _flux_load_error,
+                "hint": (
+                    "Run: cd ~/mondello-local-inference && uv run hf download "
+                    "madroid/flux.1-schnell-mflux-4bit --local-dir "
+                    f"{FLUX_MODEL_PATH}, then restart the daemon"
+                ),
+            },
+        )
+
+    width, height = _ASPECT_DIMS.get(req.aspect_ratio, (1024, 1024))
+    style_suffix = _STYLE_SUFFIX.get(req.style, "")
+    prompt = req.title
+    if req.excerpt:
+        prompt = f"{prompt}. {req.excerpt}"
+    prompt = f"{prompt}{style_suffix}"
+
+    seed = int(time.time() * 1000) & 0x7FFFFFFF
+
+    t0 = time.perf_counter()
+    try:
+        gen = _flux.generate_image(
+            seed=seed,
+            prompt=prompt,
+            num_inference_steps=4,  # schnell is 4-step
+            height=height,
+            width=width,
+            guidance=4.0,
+        )
+    except Exception as e:
+        log.exception("flux inference failed")
+        raise HTTPException(status_code=502, detail=f"flux inference failed: {type(e).__name__}: {e}") from e
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    buf = io.BytesIO()
+    gen.image.save(buf, format="JPEG", quality=92, optimize=True)
+    buf.seek(0)
+    bytes_count = buf.getbuffer().nbytes
+
+    log.info(
+        "image ok prompt_chars=%d %dx%d elapsed_ms=%d bytes=%d seed=%d",
+        len(prompt), width, height, elapsed_ms, bytes_count, seed,
+    )
+
+    return Response(
+        content=buf.read(),
+        media_type="image/jpeg",
+        headers={
+            "x-mondello-provider": "local-flux-schnell",
+            "x-mondello-elapsed-ms": str(elapsed_ms),
+            "x-mondello-seed": str(seed),
+            "x-mondello-dims": f"{width}x{height}",
         },
     )
 

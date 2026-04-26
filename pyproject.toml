@@ -11,6 +11,7 @@ dependencies = [
   "pillow>=11.0.0",
   "numpy>=2.1.0",
   "kokoro-onnx>=0.4.7",
+  "mflux>=0.17.5",
 ]
 
 [project.optional-dependencies]
