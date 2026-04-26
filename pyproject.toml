@@ -12,6 +12,7 @@ dependencies = [
   "numpy>=2.1.0",
   "kokoro-onnx>=0.4.7",
   "mflux>=0.17.5",
+  "psutil>=7.2.2",
 ]
 
 [project.optional-dependencies]
