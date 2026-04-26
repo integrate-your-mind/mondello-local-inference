@@ -1,0 +1,23 @@
+# Cloudflare Tunnel config for mondello-local-inference.
+# Save this as ~/.cloudflared/config.yml after running:
+#   cloudflared tunnel create mondello-local-inference
+#   cloudflared tunnel route dns mondello-local-inference local.mondello.dev
+#
+# Replace <TUNNEL_ID> below with the UUID printed by `cloudflared tunnel create`.
+# `cloudflared tunnel list` will also show it.
+
+tunnel: <TUNNEL_ID>
+credentials-file: /Users/romanmondello/.cloudflared/<TUNNEL_ID>.json
+
+# Strict ingress: only forward local.mondello.dev to the daemon. Anything
+# else (including direct IP probes) gets a 404. The daemon already requires
+# Bearer auth, but defense-in-depth never hurts when you're exposing a Mac.
+ingress:
+  - hostname: local.mondello.dev
+    service: http://127.0.0.1:8787
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+      keepAliveConnections: 4
+      keepAliveTimeout: 90s
+  - service: http_status:404

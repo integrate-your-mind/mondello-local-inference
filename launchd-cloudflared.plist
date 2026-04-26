@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Auto-start cloudflared tunnel at login. Reads ~/.cloudflared/config.yml
+  which points at the mondello-local-inference tunnel.
+
+  Install:
+    cp launchd-cloudflared.plist ~/Library/LaunchAgents/dev.mondello.cloudflared.plist
+    launchctl load ~/Library/LaunchAgents/dev.mondello.cloudflared.plist
+
+  Logs: tail -f /tmp/mondello-cloudflared.log
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.mondello.cloudflared</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/cloudflared</string>
+		<string>--config</string>
+		<string>/Users/romanmondello/.cloudflared/mondello-local-inference.yml</string>
+		<string>tunnel</string>
+		<string>run</string>
+		<string>mondello-local-inference</string>
+	</array>
+
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<key>StandardOutPath</key>
+	<string>/tmp/mondello-cloudflared.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/mondello-cloudflared.log</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<key>HOME</key>
+		<string>/Users/romanmondello</string>
+	</dict>
+</dict>
+</plist>
