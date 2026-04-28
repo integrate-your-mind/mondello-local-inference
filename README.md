@@ -1,100 +1,122 @@
 # mondello-local-inference
 
-Local fallback for `mondello.dev` x402 paid endpoints when MiniMax is
-unavailable (e.g. expired subscription). Runs on the M4 Max via launchd,
-exposed at `https://local.mondello.dev` via Cloudflare Tunnel.
+Kokoro TTS daemon serving as a fallback for [`mondello.dev`](https://mondello.dev)
+when the primary hosted provider (Groq PlayAI) is unreachable. Runs on
+Apple Silicon via launchd, exposed at `https://local.mondello.dev` via
+a Cloudflare Tunnel with bearer-token auth.
 
 ## Why
 
-Both `/api/x402/media/narrate` and `/api/x402/media/image/generate` were
-charging per call **before** delivering, with refund-by-email as the only
-recovery path. The Worker was refactored to `validate → deliver → settle`
-(commit `819b121`) so failed calls no longer charge — but the endpoints
-also stopped earning anything when MiniMax was down. This daemon brings
-revenue back online: the Worker tries MiniMax first, falls back to local
-inference, and only settles if either provider returns bytes.
+`mondello.dev` exposes a paid x402 audio narration endpoint at
+`/api/x402/media/narrate`. The endpoint follows
+**`validate → deliver → settle`**: USDC only moves on the EIP-3009
+authorization *after* bytes are produced. To deliver bytes when the
+hosted Groq path is down, the Worker falls through to this daemon over
+a Cloudflare Tunnel. Local inference is the insurance policy that keeps
+revenue flowing without a single point of failure.
+
+A previous version of this daemon also hosted FLUX.1-schnell for image
+generation. That triggered a kernel panic on the host under memory
+pressure (concurrent inference vs. local VM workload), so image gen was
+moved to **Cloudflare Workers AI** — same model, hosted, no machine
+load. This daemon is now TTS-only.
+
+## Endpoints
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/health` | none | Liveness + sanitized provider state for tunnel probes |
+| GET | `/diag` | bearer | Detailed paths + load errors (debugging) |
+| POST | `/tts` | bearer | Kokoro TTS, returns `audio/mpeg` |
+
+`/tts` body:
+```json
+{ "text": "string (1..9500 chars)", "voice": "af_sky", "speed": 1.0 }
+```
+
+Response headers include `x-mondello-provider: local-kokoro`,
+`x-mondello-elapsed-ms`, `x-mondello-chars`.
 
 ## Setup
 
 ```bash
-cd ~/mondello-local-inference
-uv sync                                  # install deps
+git clone https://github.com/integrate-your-mind/mondello-local-inference
+cd mondello-local-inference
+uv sync
+
+# Kokoro v1.0 weights (~330 MB model, ~28 MB voices)
 mkdir -p ~/.cache/mondello-local-inference
-# Kokoro v0.19 ONNX (~330 MB) — pulls from HuggingFace on first run
-curl -L "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files/kokoro-v0_19.onnx" \
-  -o ~/.cache/mondello-local-inference/kokoro-v0_19.onnx
-curl -L "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files/voices.json" \
-  -o ~/.cache/mondello-local-inference/voices.json
+curl -L "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" \
+  -o ~/.cache/mondello-local-inference/kokoro-v1.0.onnx
+curl -L "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" \
+  -o ~/.cache/mondello-local-inference/voices-v1.0.bin
 
-# Generate a strong shared secret
-openssl rand -hex 32                     # save this somewhere safe
+# Shared secret
+openssl rand -hex 32 > /tmp/.s
+mkdir -p ~/.config/mondello-local-inference
+printf 'LOCAL_INFERENCE_TOKEN=%s\n' "$(cat /tmp/.s)" > ~/.config/mondello-local-inference/env
+chmod 600 ~/.config/mondello-local-inference/env
+rm /tmp/.s
 
-# Point the daemon at it
-export LOCAL_INFERENCE_TOKEN=<the-secret-above>
-
-# Run for the first time (will load Kokoro on first /tts request)
+# Run
+set -a; source ~/.config/mondello-local-inference/env; set +a
 uv run uvicorn main:app --host 127.0.0.1 --port 8787
 ```
 
 Probe locally:
 
 ```bash
-curl http://127.0.0.1:8787/health | jq .
+curl http://127.0.0.1:8787/health
 curl -X POST http://127.0.0.1:8787/tts \
   -H "Authorization: Bearer $LOCAL_INFERENCE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"text":"Hello from mondello dot dev local inference."}' \
+  -d '{"text":"Hello from local inference."}' \
   -o probe.mp3
-afplay probe.mp3
 ```
 
 ## Cloudflare Tunnel
 
 ```bash
-cloudflared tunnel login                          # one-time browser auth
+cloudflared tunnel login                                            # browser auth
 cloudflared tunnel create mondello-local-inference
 cloudflared tunnel route dns mondello-local-inference local.mondello.dev
-
-# config at ~/.cloudflared/config.yml — see ./cloudflared-config.yml.example
-cloudflared tunnel run mondello-local-inference
+sed "s|<TUNNEL_ID>|$(cloudflared tunnel list --output json \
+  | jq -r '.[] | select(.name=="mondello-local-inference") | .id')|g" \
+  cloudflared-config.yml.example > ~/.cloudflared/mondello-local-inference.yml
+cloudflared --config ~/.cloudflared/mondello-local-inference.yml \
+  tunnel run mondello-local-inference
 ```
 
-## Auto-start (launchd)
-
-`launchd-mondello-inference.plist` runs the daemon at login and restarts
-on crash. `launchd-cloudflared.plist` does the same for the tunnel.
-Both are loaded with:
+## Auto-start under launchd
 
 ```bash
-cp launchd-*.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/dev.mondello.local-inference.plist
-launchctl load ~/Library/LaunchAgents/dev.mondello.cloudflared.plist
+cp launchd-mondello-inference.plist ~/Library/LaunchAgents/dev.mondello.local-inference.plist
+cp launchd-cloudflared.plist        ~/Library/LaunchAgents/dev.mondello.cloudflared.plist
+launchctl load -w ~/Library/LaunchAgents/dev.mondello.local-inference.plist
+launchctl load -w ~/Library/LaunchAgents/dev.mondello.cloudflared.plist
 ```
 
-`caffeinate -di` is wrapped around the daemon so the M4 Max won't sleep
-mid-generation.
+The daemon is wrapped in `caffeinate -di` so the host won't sleep
+mid-generation. Logs land at `/tmp/mondello-local-inference.log`.
 
-## Worker integration
+## Hardening
 
-The Worker (`mondello-dev`) reads two env vars:
+The daemon is exposed publicly via the tunnel, so it's locked down:
 
-- `LOCAL_INFERENCE_URL` — `https://local.mondello.dev`
-- `LOCAL_INFERENCE_TOKEN` — same secret as above
-
-Provider chain in `src/lib/inference-providers.ts`:
-1. MiniMax (if `MINIMAX_API_KEY` set + `MINIMAX_ENABLED !== "false"`)
-2. Local (if `LOCAL_INFERENCE_URL` set + `/health` returns ok)
-3. Otherwise: 402 with `retry: true` so caller is not charged.
-
-## Status
-
-- `/health` — ✅
-- `/tts` (Kokoro) — ✅ implemented, awaiting model download
-- `/image` (FLUX.1-schnell) — ⏳ stubbed; returns 501
+- `/docs`, `/redoc`, `/openapi.json` are **disabled** so the API schema
+  isn't world-readable.
+- `/health` is sanitized — no paths, no error messages, no auth-config
+  introspection. `/diag` carries that detail behind bearer auth.
+- All inference is **serialized** with a non-blocking `threading.Lock`.
+  Concurrent calls get `503 + Retry-After` instead of queueing — this
+  is the lesson learned from the FLUX kernel panic.
+- A `psutil` memory guard refuses `/tts` if free RAM is below 1.5 GB.
+- Request bodies are capped at 64 KiB.
+- Bearer tokens are compared with `hmac.compare_digest` (constant-time).
 
 ## License
 
-Models:
-- Kokoro-82M — Apache 2.0 (commercial OK)
-- FLUX.1-schnell — Apache 2.0 (commercial OK; **do NOT use FLUX.1-dev** —
-  non-commercial license violates the x402 paid resource flow)
+Code: **Apache-2.0** (see `LICENSE`).
+
+Models loaded by this daemon:
+- **Kokoro-82M** — Apache-2.0, commercial use OK.

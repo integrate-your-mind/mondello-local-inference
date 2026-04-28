@@ -1,24 +1,16 @@
 [project]
 name = "mondello-local-inference"
-version = "0.1.0"
-description = "Local fallback inference daemon (Kokoro TTS + FLUX image) for mondello.dev x402 endpoints"
+version = "0.2.0"
+description = "Kokoro TTS daemon for mondello.dev — fallback when Groq PlayAI is unreachable"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "fastapi>=0.118.0",
   "uvicorn[standard]>=0.34.0",
   "soundfile>=0.13.0",
-  "pillow>=11.0.0",
   "numpy>=2.1.0",
   "kokoro-onnx>=0.4.7",
-  "mflux>=0.17.5",
   "psutil>=7.2.2",
-]
-
-[project.optional-dependencies]
-flux = [
-  # MLX-native FLUX. Pulls ~6-23GB of model weights on first run.
-  "mflux>=0.5.0 ; sys_platform == 'darwin'",
 ]
 
 [tool.uv]
